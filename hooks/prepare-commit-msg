@@ -1,0 +1,126 @@
+#!/usr/bin/env bash
+#
+# prepare-commit-msg
+#   ステージ済みの差分から日本語のコミットメッセージを生成し、
+#   エディタに下書きとして流し込む。
+#
+#   設計方針: 生成に失敗しても絶対にコミットを止めない。
+#   claude が無い / タイムアウト / 空応答 のいずれでも黙って素通りする。
+#
+# 環境変数:
+#   GIT_AI_SKIP=1        このコミットだけ生成をスキップ
+#   GIT_AI_MODEL=haiku   使うモデル（未指定なら既定モデル）
+#   GIT_AI_TIMEOUT=30    生成のタイムアウト秒数
+#   GIT_AI_MAX_BYTES     diff の最大バイト数（既定 60000）
+#   GIT_AI_BARE=1        --bare を付けて高速起動（要 ANTHROPIC_API_KEY）
+#
+set -uo pipefail
+
+MSG_FILE=${1:-}
+SOURCE=${2:-}
+
+[ -z "$MSG_FILE" ] && exit 0
+
+# --- 生成をスキップする条件 ------------------------------------------------
+
+# -m / -F 指定、merge、squash、amend、テンプレート指定のときは触らない
+[ -n "$SOURCE" ] && exit 0
+
+# 明示的なスキップ
+[ -n "${GIT_AI_SKIP:-}" ] && exit 0
+
+# Claude Code のセッション内から git commit された場合。
+# CLAUDECODE=1 は Claude Code が Bash ツールで起動した子プロセスに設定される。
+# ここで抜けないと claude の中で claude が起動して無駄に遅くなる。
+[ -n "${CLAUDECODE:-}" ] && exit 0
+
+command -v claude >/dev/null 2>&1 || exit 0
+
+# --- 差分の取得 ------------------------------------------------------------
+
+MAX_BYTES=${GIT_AI_MAX_BYTES:-60000}
+
+DIFF=$(git diff --staged --no-color -- . \
+        ':(exclude)*.sum' \
+        ':(exclude)*.lock' \
+        ':(exclude)*.lockb' \
+        ':(exclude)package-lock.json' \
+        ':(exclude)pnpm-lock.yaml' \
+        ':(exclude)yarn.lock' \
+        ':(exclude)*.min.js' \
+        ':(exclude)*.min.css' \
+        ':(exclude)*.snap' \
+        ':(exclude)*_pb.go' \
+        ':(exclude)*.pb.go' \
+        ':(exclude)*.generated.*' \
+        2>/dev/null \
+      | head -c "$MAX_BYTES" \
+      | iconv -c -f UTF-8 -t UTF-8 2>/dev/null)
+
+# 差分なし（--allow-empty など）なら何もしない
+[ -z "$DIFF" ] && exit 0
+
+# 変更ファイル一覧を先頭に付けると、diff が切り詰められても全体像が伝わる
+STAT=$(git diff --staged --stat --no-color 2>/dev/null | tail -20)
+
+# --- タイムアウトコマンドの解決（macOS には timeout が無い） ----------------
+
+TIMEOUT_SEC=${GIT_AI_TIMEOUT:-30}
+TIMEOUT_CMD=()
+if command -v timeout >/dev/null 2>&1; then
+  TIMEOUT_CMD=(timeout "$TIMEOUT_SEC")
+elif command -v gtimeout >/dev/null 2>&1; then
+  TIMEOUT_CMD=(gtimeout "$TIMEOUT_SEC")
+fi
+
+# --- claude のフラグ組み立て ------------------------------------------------
+
+CLAUDE_FLAGS=(-p --permission-mode dontAsk --max-turns 1)
+[ -n "${GIT_AI_MODEL:-}" ] && CLAUDE_FLAGS+=(--model "$GIT_AI_MODEL")
+[ -n "${GIT_AI_BARE:-}" ]  && CLAUDE_FLAGS+=(--bare)
+
+read -r -d '' SYSTEM_PROMPT <<'PROMPT'
+入力は git diff --staged の出力（先頭に変更ファイル一覧）。日本語のコミットメッセージだけを返す。
+
+- 1行目は `<type>: <要約>` の形式。type は feat|fix|refactor|chore|docs|test|perf|style|build|ci のいずれかで英語小文字。要約は日本語で全角35文字以内、常体の動詞で終える（例:「〜を追加」「〜を修正」）。
+- 変更点が複数ある場合のみ、空行を空けて「- 」始まりの箇条書きで最大3行まで補足する。単一の変更なら1行目だけで終える。
+- 関数名・型名・変数名・ファイル名・パッケージ名・エンドポイントなどの識別子は翻訳せず原文のまま使う。
+- diff から読み取れないこと（課題番号、レビュー経緯、将来の予定）は書かない。推測で理由を捏造しない。
+- 前置き、コードブロック、引用符、末尾の署名や生成ツールの言及は一切付けない。メッセージ本文のみを出力する。
+
+例:
+feat: 配車APIのレスポンスにETAを追加
+fix: DispatchHandler の nil ポインタ参照を修正
+refactor: RAG のチャンク分割を chunker パッケージへ切り出し
+
+- 分割ロジックを Splitter インタフェース化
+- 既存の呼び出し元を新APIに追従
+PROMPT
+
+# --- 生成 -------------------------------------------------------------------
+
+MSG=$(printf '%s\n\n%s' "$STAT" "$DIFF" \
+      | "${TIMEOUT_CMD[@]}" claude "${CLAUDE_FLAGS[@]}" \
+          --append-system-prompt "$SYSTEM_PROMPT" \
+        2>/dev/null) || exit 0
+
+# 空 / エラー文字列っぽいものは捨てる
+[ -z "${MSG//[[:space:]]/}" ] && exit 0
+
+# 念のため、囲みコードブロックが付いてきた場合は剥がす
+MSG=$(printf '%s' "$MSG" | sed -e '/^```/d')
+
+# --- 書き込み ---------------------------------------------------------------
+# 既存の内容（コメント行やテンプレート）は残し、その上に下書きを置く。
+# 気に入らなければエディタで1行目を消すだけで通常運用に戻れる。
+
+ORIGINAL=$(cat "$MSG_FILE")
+{
+  printf '%s\n' "$MSG"
+  printf '\n'
+  printf '# ^^^ 上の下書きは自動生成です。自由に書き換えてください。\n'
+  printf '# 生成を止めたいときは GIT_AI_SKIP=1 git commit\n'
+  printf '%s\n' "$ORIGINAL"
+} > "$MSG_FILE"
+
+exit 0
