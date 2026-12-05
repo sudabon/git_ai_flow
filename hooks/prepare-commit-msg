@@ -4,15 +4,17 @@
 #   ステージ済みの差分から日本語のコミットメッセージを生成し、
 #   エディタに下書きとして流し込む。
 #
-#   設計方針: 生成に失敗しても絶対にコミットを止めない。
-#   claude が無い / タイムアウト / 空応答 のいずれでも黙って素通りする。
+#   設計方針: 生成に失敗した場合はエラーを表示して非0終了し、エディタを起動しない。
+#   手動でコミットしたい場合は GIT_AI_SKIP=1 git commit でスキップする。
 #
 # 環境変数:
+#   GIT_AI_AGENT=claude  使うエージェント（claude / codex / agy。既定 claude）
 #   GIT_AI_SKIP=1        このコミットだけ生成をスキップ
-#   GIT_AI_MODEL=haiku   使うモデル（未指定なら既定モデル）
+#   GIT_AI_MODEL=haiku   使うモデル（未指定なら各エージェントの既定モデル）
+#   GIT_AI_EFFORT=low    agy の推論強度（既定 low）
 #   GIT_AI_TIMEOUT=30    生成のタイムアウト秒数
 #   GIT_AI_MAX_BYTES     diff の最大バイト数（既定 60000）
-#   GIT_AI_BARE=1        --bare を付けて高速起動（要 ANTHROPIC_API_KEY）
+#   GIT_AI_BARE=1        claude に --bare を付けて高速起動（要 ANTHROPIC_API_KEY）
 #
 set -uo pipefail
 
@@ -34,7 +36,19 @@ SOURCE=${2:-}
 # ここで抜けないと claude の中で claude が起動して無駄に遅くなる。
 [ -n "${CLAUDECODE:-}" ] && exit 0
 
-command -v claude >/dev/null 2>&1 || exit 0
+fail() {
+  printf 'prepare-commit-msg: %s\n' "$1" >&2
+  printf 'prepare-commit-msg: 手動でコミットするには GIT_AI_SKIP=1 git commit を実行してください。\n' >&2
+  exit 1
+}
+
+AGENT=${GIT_AI_AGENT:-claude}
+case "$AGENT" in
+  claude|codex|agy) ;;
+  *) fail "未対応の GIT_AI_AGENT です: '$AGENT'（claude / codex / agy のいずれかを指定してください）" ;;
+esac
+
+command -v "$AGENT" >/dev/null 2>&1 || fail "$AGENT コマンドが見つかりません"
 
 # --- 差分の取得 ------------------------------------------------------------
 
@@ -83,13 +97,7 @@ elif command -v gtimeout >/dev/null 2>&1; then
   TIMEOUT_CMD=(gtimeout "$TIMEOUT_SEC")
 fi
 
-# --- claude のフラグ組み立て ------------------------------------------------
-
-# --tools "" と --strict-mcp-config で組み込みツールと MCP ツールを無効にし、
-# 入力だけで1ターンで答えさせる（MCP サーバを起動しない分、起動も速くなる）
-CLAUDE_FLAGS=(-p --permission-mode dontAsk --max-turns 1 --tools "" --strict-mcp-config)
-[ -n "${GIT_AI_MODEL:-}" ] && CLAUDE_FLAGS+=(--model "$GIT_AI_MODEL")
-[ -n "${GIT_AI_BARE:-}" ]  && CLAUDE_FLAGS+=(--bare)
+# --- プロンプト -------------------------------------------------------------
 
 read -r -d '' SYSTEM_PROMPT <<'PROMPT'
 入力は git diff --staged の出力（先頭に変更ファイル一覧）。日本語のコミットメッセージだけを返す。
@@ -112,21 +120,68 @@ PROMPT
 
 # --- 生成 -------------------------------------------------------------------
 
-MSG=$(printf '%s\n\n%s\n%s' "$STAT" "$DIFF" "$TRUNCATED_NOTE" \
-      | "${TIMEOUT_CMD[@]}" claude "${CLAUDE_FLAGS[@]}" \
-          --append-system-prompt "$SYSTEM_PROMPT" \
-        2>/dev/null) || exit 0
+ERR_FILE=$(mktemp)
+OUT_FILE=$(mktemp)
+trap 'rm -f "$ERR_FILE" "$OUT_FILE"' EXIT
 
-# 空 / エラー文字列っぽいものは捨てる
-[ -z "${MSG//[[:space:]]/}" ] && exit 0
+case "$AGENT" in
+  claude)
+    # --tools "" と --strict-mcp-config で組み込みツールと MCP ツールを無効にし、
+    # 入力だけで1ターンで答えさせる（MCP サーバを起動しない分、起動も速くなる）
+    CLAUDE_FLAGS=(-p --permission-mode dontAsk --max-turns 1 --tools "" --strict-mcp-config)
+    [ -n "${GIT_AI_MODEL:-}" ] && CLAUDE_FLAGS+=(--model "$GIT_AI_MODEL")
+    [ -n "${GIT_AI_BARE:-}" ]  && CLAUDE_FLAGS+=(--bare)
+    MSG=$(printf '%s\n\n%s\n%s' "$STAT" "$DIFF" "$TRUNCATED_NOTE" \
+          | ${TIMEOUT_CMD[@]+"${TIMEOUT_CMD[@]}"} claude "${CLAUDE_FLAGS[@]}" \
+              --append-system-prompt "$SYSTEM_PROMPT" \
+            2>"$ERR_FILE")
+    STATUS=$?
+    ;;
+  codex)
+    CODEX_FLAGS=(exec --ephemeral --sandbox read-only --color never -o "$OUT_FILE")
+    [ -n "${GIT_AI_MODEL:-}" ] && CODEX_FLAGS+=(-m "$GIT_AI_MODEL")
+    MSG=$(printf '%s\n\n%s\n%s' "$STAT" "$DIFF" "$TRUNCATED_NOTE" \
+          | ${TIMEOUT_CMD[@]+"${TIMEOUT_CMD[@]}"} codex "${CODEX_FLAGS[@]}" \
+              "$SYSTEM_PROMPT" \
+            2>"$ERR_FILE")
+    STATUS=$?
+    if [ "$STATUS" -eq 0 ] && [ -s "$OUT_FILE" ]; then
+      MSG=$(cat "$OUT_FILE")
+    fi
+    ;;
+  agy)
+    AGY_FLAGS=(--disable-slash-commands --output-format text --effort "${GIT_AI_EFFORT:-low}" --print-timeout "${TIMEOUT_SEC}s")
+    [ -n "${GIT_AI_MODEL:-}" ] && AGY_FLAGS+=(--model "$GIT_AI_MODEL")
+    FULL_PROMPT=$(printf '%s\n\n%s\n\n%s\n%s' "$SYSTEM_PROMPT" "$STAT" "$DIFF" "$TRUNCATED_NOTE")
+    MSG=$(${TIMEOUT_CMD[@]+"${TIMEOUT_CMD[@]}"} agy "${AGY_FLAGS[@]}" -p "$FULL_PROMPT" 2>"$ERR_FILE")
+    STATUS=$?
+    ;;
+esac
 
-# ツールが使えないのにツール呼び出しを本文として書いてきた場合も捨てる
+if [ "$STATUS" -ne 0 ]; then
+  if [ "$STATUS" -eq 124 ]; then
+    fail "コミットメッセージの生成がタイムアウトしました (${TIMEOUT_SEC}秒)"
+  fi
+  ERR_DETAIL=$(cat "$ERR_FILE")
+  [ -z "${ERR_DETAIL//[[:space:]]/}" ] && ERR_DETAIL=$MSG
+  if [ -n "${ERR_DETAIL//[[:space:]]/}" ]; then
+    fail "コミットメッセージの生成に失敗しました (exit $STATUS): $ERR_DETAIL"
+  else
+    fail "コミットメッセージの生成に失敗しました (exit $STATUS)"
+  fi
+fi
+
+# ツールが使えないのにツール呼び出しを本文として書いてきた場合はエラー
 case "$MSG" in
-  *'<invoke'*|*'<parameter'*|*'function_calls'*) exit 0 ;;
+  *'<invoke'*|*'<parameter'*|*'function_calls'*)
+    fail "不正な出力（ツール呼び出し記法）のため中止しました" ;;
 esac
 
 # 念のため、囲みコードブロックが付いてきた場合は剥がす
 MSG=$(printf '%s' "$MSG" | sed -e '/^```/d')
+
+# 空応答はエラー
+[ -z "${MSG//[[:space:]]/}" ] && fail "生成されたコミットメッセージが空でした"
 
 # --- 書き込み ---------------------------------------------------------------
 # 既存の内容（コメント行やテンプレート）は残し、その上に下書きを置く。

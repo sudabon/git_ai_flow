@@ -1,6 +1,6 @@
 # git-ai-flow
 
-`claude -p` を git に噛ませて、コミットメッセージ（日本語）とブランチ名（英語 kebab-case）の
+`claude` / `codex` / `agy` を git に噛ませて、コミットメッセージ（日本語）とブランチ名（英語 kebab-case）の
 入力を省くための小さな仕掛けです。
 
 ## 中身
@@ -14,7 +14,7 @@ git-ai-flow/
 
 ## 前提
 
-- `claude`（Claude Code CLI）にログイン済みであること
+- 使うエージェントの CLI にログイン済みであること（`claude` / `codex` / `agy` のいずれか。既定は `claude`）
 - `jq`（ブランチ名生成の JSON パースに使用）— `brew install jq`
 - `gh`（`gnbi` を使う場合のみ）
 
@@ -82,17 +82,26 @@ $ gprd > /tmp/pr.md && gh pr create --body-file /tmp/pr.md
 
 | 変数 | 説明 |
 | --- | --- |
+| `GIT_AI_AGENT` | 使うエージェント（`claude` / `codex` / `agy`、既定 `claude`） |
 | `GIT_AI_SKIP=1` | そのコミットだけ生成をスキップ |
-| `GIT_AI_MODEL` | 使うモデル（例 `haiku`）。軽いモデルにすると体感がかなり速くなる |
+| `GIT_AI_MODEL` | 使うモデル（例 `haiku`, `o4-mini`, `gemini-4-neon-low`）。軽いモデルにすると体感がかなり速くなる |
+| `GIT_AI_EFFORT` | `agy` の推論強度（`low` / `medium` / `high` など、既定 `low`） |
 | `GIT_AI_TIMEOUT` | 生成のタイムアウト秒数（既定 30） |
 | `GIT_AI_MAX_BYTES` | フックに渡す diff の最大バイト数（既定 60000） |
-| `GIT_AI_BARE=1` | `--bare` を付けて高速起動（下記の注意あり） |
+| `GIT_AI_BARE=1` | `claude` に `--bare` を付けて高速起動（下記の注意あり） |
 | `GIT_AI_BASE` | `gprd` の比較先ブランチ（既定 `main`） |
+
+エージェント切り替えの例:
+
+```bash
+GIT_AI_AGENT=codex git commit
+GIT_AI_AGENT=agy GIT_AI_MODEL=gemini-4-neon-low gnb ログイン機能を追加
+GIT_AI_AGENT=codex gprd
+```
 
 ## 設計上の判断
 
-**失敗してもコミットを止めない。** `claude` が無い、タイムアウトした、空応答だった、
-どのケースでも `exit 0` で素通りします。AI が落ちている日に commit できなくなるのは論外なので。
+**失敗時はエラーを出して中止する。** `claude` が無い、利用制限・認証エラー、タイムアウト、空応答などの場合はエラー内容を表示して非 0 で終了し、エディタを起動しません。手動でコミットしたいときは `GIT_AI_SKIP=1 git commit` でスキップできます。
 
 **diff はパイプで渡す。** Claude 側に `git diff` を実行させると、ツール呼び出しのラウンド
 トリップが増えて遅くなります。標準入力で渡せばツール実行ゼロ・1 ターンで完結します。
