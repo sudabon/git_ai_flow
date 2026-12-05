@@ -84,19 +84,30 @@ $ gprd > /tmp/pr.md && gh pr create --body-file /tmp/pr.md
 | --- | --- |
 | `GIT_AI_AGENT` | 使うエージェント（`claude` / `codex` / `agy`、既定 `claude`） |
 | `GIT_AI_SKIP=1` | そのコミットだけ生成をスキップ |
-| `GIT_AI_MODEL` | 使うモデル（例 `haiku`, `o4-mini`, `gemini-4-neon-low`）。軽いモデルにすると体感がかなり速くなる |
+| `GIT_AI_MODEL` | 全エージェント共通でモデルを上書き（未指定なら `GIT_AI_AGENT` に応じた軽量モデルを自動選択。空文字 `GIT_AI_MODEL=""` で各CLIの既定モデルを使用） |
+| `GIT_AI_MODEL_CLAUDE` | `claude` 用の既定モデル（既定 `haiku`） |
+| `GIT_AI_MODEL_CODEX` | `codex` 用の既定モデル（既定 `gpt-6-luna`） |
+| `GIT_AI_MODEL_AGY` | `agy` 用の既定モデル（既定 `gemini-4-hydrogen`） |
 | `GIT_AI_EFFORT` | `agy` の推論強度（`low` / `medium` / `high` など、既定 `low`） |
 | `GIT_AI_TIMEOUT` | 生成のタイムアウト秒数（既定 30） |
 | `GIT_AI_MAX_BYTES` | フックに渡す diff の最大バイト数（既定 60000） |
 | `GIT_AI_BARE=1` | `claude` に `--bare` を付けて高速起動（下記の注意あり） |
 | `GIT_AI_BASE` | `gprd` の比較先ブランチ（既定 `main`） |
 
-エージェント切り替えの例:
+エージェント切り替えの例（`GIT_AI_AGENT` を指定するだけで対応する軽量モデルが自動選択されます）:
 
 ```bash
-GIT_AI_AGENT=codex git commit
-GIT_AI_AGENT=agy GIT_AI_MODEL=gemini-4-neon-low gnb ログイン機能を追加
-GIT_AI_AGENT=codex gprd
+GIT_AI_AGENT=codex git commit                         # gpt-6-luna を自動選択
+GIT_AI_AGENT=agy gnb ログイン機能を追加                # gemini-4-hydrogen を自動選択
+GIT_AI_AGENT=agy GIT_AI_MODEL=gemini-4-neon gprd      # 1回だけモデルを上書き
+```
+
+エージェントごとの既定モデルを好みに変えたい場合は、`~/.bash_profile` や `~/.zshrc` に個別の変数を書けます:
+
+```bash
+export GIT_AI_MODEL_CLAUDE=haiku
+export GIT_AI_MODEL_CODEX=gpt-6.1-terra
+export GIT_AI_MODEL_AGY=gemini-4-hydrogen
 ```
 
 ## 設計上の判断

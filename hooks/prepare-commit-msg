@@ -8,13 +8,16 @@
 #   手動でコミットしたい場合は GIT_AI_SKIP=1 git commit でスキップする。
 #
 # 環境変数:
-#   GIT_AI_AGENT=claude  使うエージェント（claude / codex / agy。既定 claude）
-#   GIT_AI_SKIP=1        このコミットだけ生成をスキップ
-#   GIT_AI_MODEL=haiku   使うモデル（未指定なら各エージェントの既定モデル）
-#   GIT_AI_EFFORT=low    agy の推論強度（既定 low）
-#   GIT_AI_TIMEOUT=30    生成のタイムアウト秒数
-#   GIT_AI_MAX_BYTES     diff の最大バイト数（既定 60000）
-#   GIT_AI_BARE=1        claude に --bare を付けて高速起動（要 ANTHROPIC_API_KEY）
+#   GIT_AI_AGENT=claude         使うエージェント（claude / codex / agy。既定 claude）
+#   GIT_AI_SKIP=1               このコミットだけ生成をスキップ
+#   GIT_AI_MODEL=...            全エージェント共通でモデルを上書き（空文字指定でCLI既定を使用）
+#   GIT_AI_MODEL_CLAUDE=haiku   claude 用の既定モデル
+#   GIT_AI_MODEL_CODEX=gpt-6-luna         codex 用の既定モデル
+#   GIT_AI_MODEL_AGY=gemini-4-hydrogen    agy 用の既定モデル
+#   GIT_AI_EFFORT=low           agy の推論強度（既定 low）
+#   GIT_AI_TIMEOUT=30           生成のタイムアウト秒数
+#   GIT_AI_MAX_BYTES            diff の最大バイト数（既定 60000）
+#   GIT_AI_BARE=1               claude に --bare を付けて高速起動（要 ANTHROPIC_API_KEY）
 #
 set -uo pipefail
 
@@ -47,6 +50,16 @@ case "$AGENT" in
   claude|codex|agy) ;;
   *) fail "未対応の GIT_AI_AGENT です: '$AGENT'（claude / codex / agy のいずれかを指定してください）" ;;
 esac
+
+if [ "${GIT_AI_MODEL+x}" = "x" ]; then
+  MODEL=$GIT_AI_MODEL
+else
+  case "$AGENT" in
+    claude) MODEL=${GIT_AI_MODEL_CLAUDE-haiku} ;;
+    codex)  MODEL=${GIT_AI_MODEL_CODEX-gpt-6-luna} ;;
+    agy)    MODEL=${GIT_AI_MODEL_AGY-gemini-4-hydrogen} ;;
+  esac
+fi
 
 command -v "$AGENT" >/dev/null 2>&1 || fail "$AGENT コマンドが見つかりません"
 
@@ -129,7 +142,7 @@ case "$AGENT" in
     # --tools "" と --strict-mcp-config で組み込みツールと MCP ツールを無効にし、
     # 入力だけで1ターンで答えさせる（MCP サーバを起動しない分、起動も速くなる）
     CLAUDE_FLAGS=(-p --permission-mode dontAsk --max-turns 1 --tools "" --strict-mcp-config)
-    [ -n "${GIT_AI_MODEL:-}" ] && CLAUDE_FLAGS+=(--model "$GIT_AI_MODEL")
+    [ -n "$MODEL" ] && CLAUDE_FLAGS+=(--model "$MODEL")
     [ -n "${GIT_AI_BARE:-}" ]  && CLAUDE_FLAGS+=(--bare)
     MSG=$(printf '%s\n\n%s\n%s' "$STAT" "$DIFF" "$TRUNCATED_NOTE" \
           | ${TIMEOUT_CMD[@]+"${TIMEOUT_CMD[@]}"} claude "${CLAUDE_FLAGS[@]}" \
@@ -139,7 +152,7 @@ case "$AGENT" in
     ;;
   codex)
     CODEX_FLAGS=(exec --ephemeral --sandbox read-only --color never -o "$OUT_FILE")
-    [ -n "${GIT_AI_MODEL:-}" ] && CODEX_FLAGS+=(-m "$GIT_AI_MODEL")
+    [ -n "$MODEL" ] && CODEX_FLAGS+=(-m "$MODEL")
     MSG=$(printf '%s\n\n%s\n%s' "$STAT" "$DIFF" "$TRUNCATED_NOTE" \
           | ${TIMEOUT_CMD[@]+"${TIMEOUT_CMD[@]}"} codex "${CODEX_FLAGS[@]}" \
               "$SYSTEM_PROMPT" \
@@ -151,7 +164,7 @@ case "$AGENT" in
     ;;
   agy)
     AGY_FLAGS=(--disable-slash-commands --output-format text --effort "${GIT_AI_EFFORT:-low}" --print-timeout "${TIMEOUT_SEC}s")
-    [ -n "${GIT_AI_MODEL:-}" ] && AGY_FLAGS+=(--model "$GIT_AI_MODEL")
+    [ -n "$MODEL" ] && AGY_FLAGS+=(--model "$MODEL")
     FULL_PROMPT=$(printf '%s\n\n%s\n\n%s\n%s' "$SYSTEM_PROMPT" "$STAT" "$DIFF" "$TRUNCATED_NOTE")
     MSG=$(${TIMEOUT_CMD[@]+"${TIMEOUT_CMD[@]}"} agy "${AGY_FLAGS[@]}" -p "$FULL_PROMPT" 2>"$ERR_FILE")
     STATUS=$?

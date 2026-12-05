@@ -13,11 +13,14 @@
 #   gprd             現在のブランチの差分から PR タイトルと本文を出力（作成はしない）
 #
 # 環境変数:
-#   GIT_AI_AGENT=claude  使うエージェント（claude / codex / agy。既定 claude）
-#   GIT_AI_MODEL=haiku   使うモデル（未指定なら各エージェントの既定モデル）
-#   GIT_AI_EFFORT=low    agy の推論強度（既定 low）
-#   GIT_AI_BARE=1        claude に --bare を付けて高速起動（要 ANTHROPIC_API_KEY）
-#   GIT_AI_BASE=main     PR の比較先ブランチ（既定 main）
+#   GIT_AI_AGENT=claude         使うエージェント（claude / codex / agy。既定 claude）
+#   GIT_AI_MODEL=...            全エージェント共通でモデルを上書き（空文字指定でCLI既定を使用）
+#   GIT_AI_MODEL_CLAUDE=haiku   claude 用の既定モデル
+#   GIT_AI_MODEL_CODEX=gpt-6-luna         codex 用の既定モデル
+#   GIT_AI_MODEL_AGY=gemini-4-hydrogen    agy 用の既定モデル
+#   GIT_AI_EFFORT=low           agy の推論強度（既定 low）
+#   GIT_AI_BARE=1               claude に --bare を付けて高速起動（要 ANTHROPIC_API_KEY）
+#   GIT_AI_BASE=main            PR の比較先ブランチ（既定 main）
 
 # --- 内部ヘルパー -----------------------------------------------------------
 
@@ -29,6 +32,19 @@ _git_ai_agent() {
       echo "未対応の GIT_AI_AGENT です: '$agent'（claude / codex / agy のいずれかを指定してください）" >&2
       return 1
       ;;
+  esac
+}
+
+_git_ai_model() {
+  local agent="$1"
+  if [ "${GIT_AI_MODEL+x}" = "x" ]; then
+    printf '%s' "$GIT_AI_MODEL"
+    return 0
+  fi
+  case "$agent" in
+    claude) printf '%s' "${GIT_AI_MODEL_CLAUDE-haiku}" ;;
+    codex)  printf '%s' "${GIT_AI_MODEL_CODEX-gpt-6-luna}" ;;
+    agy)    printf '%s' "${GIT_AI_MODEL_AGY-gemini-4-hydrogen}" ;;
   esac
 }
 
@@ -64,18 +80,19 @@ gnb() {
     echo "使い方: gnb <これからやる作業の説明>" >&2; return 1
   fi
 
-  local agent name ans err_file err_msg schema_file out_file full_prompt
+  local agent model name ans err_file err_msg schema_file out_file full_prompt
   local args
   agent=$(_git_ai_agent) || return 1
+  model=$(_git_ai_model "$agent")
   err_file=$(mktemp)
   schema_file=''
   out_file=''
 
-  echo "ブランチ名を生成中 ($agent)..." >&2
+  echo "ブランチ名を生成中 ($agent${model:+ / $model})..." >&2
   case "$agent" in
     claude)
       args=(-p --permission-mode dontAsk --max-turns 1 --tools "" --strict-mcp-config)
-      [ -n "${GIT_AI_MODEL:-}" ] && args+=(--model "$GIT_AI_MODEL")
+      [ -n "$model" ] && args+=(--model "$model")
       [ -n "${GIT_AI_BARE:-}" ]  && args+=(--bare)
       name=$(claude "${args[@]}" \
                --output-format json \
@@ -89,14 +106,14 @@ gnb() {
       out_file=$(mktemp)
       printf '%s' "$_git_ai_branch_schema" > "$schema_file"
       args=(exec --ephemeral --sandbox read-only --color never --output-schema "$schema_file" -o "$out_file")
-      [ -n "${GIT_AI_MODEL:-}" ] && args+=(-m "$GIT_AI_MODEL")
+      [ -n "$model" ] && args+=(-m "$model")
       printf '作業内容: %s\n' "$*" \
         | codex "${args[@]}" "$_git_ai_branch_prompt" >/dev/null 2>"$err_file"
       name=$(jq -r '.branch // empty' "$out_file" 2>/dev/null)
       ;;
     agy)
       args=(--disable-slash-commands --output-format json --effort "${GIT_AI_EFFORT:-low}" --json-schema "$_git_ai_branch_schema")
-      [ -n "${GIT_AI_MODEL:-}" ] && args+=(--model "$GIT_AI_MODEL")
+      [ -n "$model" ] && args+=(--model "$model")
       full_prompt=$(printf '%s\n\n作業内容: %s' "$_git_ai_branch_prompt" "$*")
       name=$(agy "${args[@]}" -p "$full_prompt" 2>"$err_file" \
              | jq -r '.structured_output.branch // empty' 2>/dev/null)
@@ -158,9 +175,10 @@ _git_ai_pr_prompt='入力はブランチのコミット一覧と差分。日本�
 gprd() {
   _git_ai_check || return 1
 
-  local agent base log diff err_file out_file full_prompt rc
+  local agent model base log diff err_file out_file full_prompt rc
   local args
   agent=$(_git_ai_agent) || return 1
+  model=$(_git_ai_model "$agent")
   base=${GIT_AI_BASE:-main}
 
   if ! git rev-parse --verify "$base" >/dev/null 2>&1; then
@@ -175,7 +193,7 @@ gprd() {
   diff=$(git diff --no-color "${base}...HEAD" -- . ':(exclude)*.sum' ':(exclude)*.lock' \
          | head -c 80000 | iconv -c -f UTF-8 -t UTF-8 2>/dev/null)
 
-  echo "PR の説明を生成中 ($agent)..." >&2
+  echo "PR の説明を生成中 ($agent${model:+ / $model})..." >&2
   err_file=$(mktemp)
   out_file=''
   rc=0
@@ -185,7 +203,7 @@ gprd() {
       # --tools "" と --strict-mcp-config でツールを無効化する。差分は切り詰めているため、
       # ツールが使えるとモデルが続きを読もうとして --max-turns 1 で失敗する。
       args=(-p --permission-mode dontAsk --max-turns 1 --tools "" --strict-mcp-config)
-      [ -n "${GIT_AI_MODEL:-}" ] && args+=(--model "$GIT_AI_MODEL")
+      [ -n "$model" ] && args+=(--model "$model")
       [ -n "${GIT_AI_BARE:-}" ]  && args+=(--bare)
       printf 'コミット一覧:\n%s\n\n差分:\n%s' "$log" "$diff" \
         | claude "${args[@]}" --append-system-prompt "$_git_ai_pr_prompt" 2>"$err_file"
@@ -194,7 +212,7 @@ gprd() {
     codex)
       out_file=$(mktemp)
       args=(exec --ephemeral --sandbox read-only --color never -o "$out_file")
-      [ -n "${GIT_AI_MODEL:-}" ] && args+=(-m "$GIT_AI_MODEL")
+      [ -n "$model" ] && args+=(-m "$model")
       printf 'コミット一覧:\n%s\n\n差分:\n%s' "$log" "$diff" \
         | codex "${args[@]}" "$_git_ai_pr_prompt" >/dev/null 2>"$err_file"
       rc=$?
@@ -204,7 +222,7 @@ gprd() {
       ;;
     agy)
       args=(--disable-slash-commands --output-format text --effort "${GIT_AI_EFFORT:-low}")
-      [ -n "${GIT_AI_MODEL:-}" ] && args+=(--model "$GIT_AI_MODEL")
+      [ -n "$model" ] && args+=(--model "$model")
       full_prompt=$(printf '%s\n\nコミット一覧:\n%s\n\n差分:\n%s' "$_git_ai_pr_prompt" "$log" "$diff")
       agy "${args[@]}" -p "$full_prompt" 2>"$err_file"
       rc=$?
