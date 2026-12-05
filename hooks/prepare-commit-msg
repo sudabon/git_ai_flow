@@ -40,6 +40,7 @@ command -v claude >/dev/null 2>&1 || exit 0
 
 MAX_BYTES=${GIT_AI_MAX_BYTES:-60000}
 
+# 切り詰めの有無を判定するため、上限より1バイト多く読む
 DIFF=$(git diff --staged --no-color -- . \
         ':(exclude)*.sum' \
         ':(exclude)*.lock' \
@@ -54,14 +55,23 @@ DIFF=$(git diff --staged --no-color -- . \
         ':(exclude)*.pb.go' \
         ':(exclude)*.generated.*' \
         2>/dev/null \
-      | head -c "$MAX_BYTES" \
+      | head -c "$((MAX_BYTES + 1))" \
       | iconv -c -f UTF-8 -t UTF-8 2>/dev/null)
 
 # 差分なし（--allow-empty など）なら何もしない
 [ -z "$DIFF" ] && exit 0
 
-# 変更ファイル一覧を先頭に付けると、diff が切り詰められても全体像が伝わる
-STAT=$(git diff --staged --stat --no-color 2>/dev/null | tail -20)
+# 黙って切り詰めると、モデルが続きを読もうとしてツールを呼び、--max-turns 1 で失敗する。
+# 切り詰めたことを入力に明記して、変更ファイル一覧から判断させる。
+TRUNCATED_NOTE=''
+if [ "$(printf '%s' "$DIFF" | wc -c)" -gt "$MAX_BYTES" ]; then
+  DIFF=$(printf '%s' "$DIFF" | head -c "$MAX_BYTES" | iconv -c -f UTF-8 -t UTF-8 2>/dev/null)
+  TRUNCATED_NOTE="（注: 差分は先頭 ${MAX_BYTES} バイトで切り詰めています。以降のファイルは先頭の変更ファイル一覧から判断してください）"
+fi
+
+# 変更ファイル一覧を先頭に付けると、diff が切り詰められても全体像が伝わる。
+# 先頭のファイルから載せ、件数が多くても最終行の集計（N files changed）は残る。
+STAT=$(git diff --staged --stat --stat-count=100 --no-color 2>/dev/null)
 
 # --- タイムアウトコマンドの解決（macOS には timeout が無い） ----------------
 
@@ -75,7 +85,9 @@ fi
 
 # --- claude のフラグ組み立て ------------------------------------------------
 
-CLAUDE_FLAGS=(-p --permission-mode dontAsk --max-turns 1)
+# --tools "" と --strict-mcp-config で組み込みツールと MCP ツールを無効にし、
+# 入力だけで1ターンで答えさせる（MCP サーバを起動しない分、起動も速くなる）
+CLAUDE_FLAGS=(-p --permission-mode dontAsk --max-turns 1 --tools "" --strict-mcp-config)
 [ -n "${GIT_AI_MODEL:-}" ] && CLAUDE_FLAGS+=(--model "$GIT_AI_MODEL")
 [ -n "${GIT_AI_BARE:-}" ]  && CLAUDE_FLAGS+=(--bare)
 
@@ -87,6 +99,7 @@ read -r -d '' SYSTEM_PROMPT <<'PROMPT'
 - 関数名・型名・変数名・ファイル名・パッケージ名・エンドポイントなどの識別子は翻訳せず原文のまま使う。
 - diff から読み取れないこと（課題番号、レビュー経緯、将来の予定）は書かない。推測で理由を捏造しない。
 - 前置き、コードブロック、引用符、末尾の署名や生成ツールの言及は一切付けない。メッセージ本文のみを出力する。
+- ツールは使えない。入力だけで答え、コマンド実行やファイル確認を求める文、ツール呼び出しの記法は書かない。差分が途中で切れていても、変更ファイル一覧から全体を要約する。
 
 例:
 feat: 配車APIのレスポンスにETAを追加
@@ -99,13 +112,18 @@ PROMPT
 
 # --- 生成 -------------------------------------------------------------------
 
-MSG=$(printf '%s\n\n%s' "$STAT" "$DIFF" \
+MSG=$(printf '%s\n\n%s\n%s' "$STAT" "$DIFF" "$TRUNCATED_NOTE" \
       | "${TIMEOUT_CMD[@]}" claude "${CLAUDE_FLAGS[@]}" \
           --append-system-prompt "$SYSTEM_PROMPT" \
         2>/dev/null) || exit 0
 
 # 空 / エラー文字列っぽいものは捨てる
 [ -z "${MSG//[[:space:]]/}" ] && exit 0
+
+# ツールが使えないのにツール呼び出しを本文として書いてきた場合も捨てる
+case "$MSG" in
+  *'<invoke'*|*'<parameter'*|*'function_calls'*) exit 0 ;;
+esac
 
 # 念のため、囲みコードブロックが付いてきた場合は剥がす
 MSG=$(printf '%s' "$MSG" | sed -e '/^```/d')
